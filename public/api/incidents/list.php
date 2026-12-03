@@ -5,8 +5,10 @@ declare(strict_types=1);
  * PADRE BURGOS MDRRMO
  * INCIDENT LIST API
  *
- * Endpoint:
- * https://mdrrmo-api-1-a3z8.onrender.com/api/incidents/list.php
+ * GET /api/incidents/list.php
+ *
+ * Returns emergency reports from:
+ * public.emergency_incidents
  */
 
 // --------------------------------------------------
@@ -27,10 +29,29 @@ if (in_array($origin, $allowedOrigins, true)) {
 
 header('Access-Control-Allow-Methods: GET, OPTIONS');
 header('Access-Control-Allow-Headers: Content-Type, Authorization');
+header('Access-Control-Max-Age: 86400');
 header('Content-Type: application/json; charset=utf-8');
 
 // --------------------------------------------------
-// 2. HANDLE PREFLIGHT REQUEST
+// 2. JSON RESPONSE FUNCTION
+// --------------------------------------------------
+
+function respond(int $status, array $data): never
+{
+    http_response_code($status);
+
+    echo json_encode(
+        $data,
+        JSON_UNESCAPED_SLASHES |
+        JSON_UNESCAPED_UNICODE |
+        JSON_INVALID_UTF8_SUBSTITUTE
+    );
+
+    exit;
+}
+
+// --------------------------------------------------
+// 3. HANDLE CORS PREFLIGHT
 // --------------------------------------------------
 
 if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
@@ -39,22 +60,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
 }
 
 // --------------------------------------------------
-// 3. ALLOW GET ONLY
+// 4. ALLOW GET REQUESTS ONLY
 // --------------------------------------------------
 
 if ($_SERVER['REQUEST_METHOD'] !== 'GET') {
-    http_response_code(405);
+    header('Allow: GET, OPTIONS');
 
-    echo json_encode([
+    respond(405, [
         'success' => false,
-        'message' => 'Method not allowed. Use GET.'
+        'message' => 'Use GET to retrieve emergency reports.'
     ]);
-
-    exit;
 }
 
 // --------------------------------------------------
-// 4. DATABASE CONNECTION
+// 5. DATABASE CONNECTION
 // --------------------------------------------------
 
 try {
@@ -63,7 +82,7 @@ try {
 
     if (!function_exists('getDatabaseConnection')) {
         throw new RuntimeException(
-            'Database connection function not found.'
+            'Database connection helper was not loaded.'
         );
     }
 
@@ -76,42 +95,21 @@ try {
     }
 
     // --------------------------------------------------
-    // 5. FETCH INCIDENT REPORTS
+    // 6. FETCH EMERGENCY INCIDENTS
     // --------------------------------------------------
 
     $sql = "
         SELECT
-            incident_id AS id,
-            emergency_type AS type,
+            incident_id,
+            emergency_type,
             description,
             persons_affected,
             latitude,
             longitude,
+            gps_accuracy,
+            status,
             reported_at,
-            photo_path,
-            CASE
-                WHEN LOWER(COALESCE(status, 'reported'))
-                    IN ('reported', 'new', 'pending')
-                    THEN 'New'
-
-                WHEN LOWER(COALESCE(status, ''))
-                    IN ('acknowledged')
-                    THEN 'Acknowledged'
-
-                WHEN LOWER(COALESCE(status, ''))
-                    IN ('under assessment', 'assessing')
-                    THEN 'Under Assessment'
-
-                WHEN LOWER(COALESCE(status, ''))
-                    IN ('dispatched')
-                    THEN 'Dispatched'
-
-                WHEN LOWER(COALESCE(status, ''))
-                    IN ('resolved', 'closed')
-                    THEN 'Resolved'
-
-                ELSE COALESCE(status, 'New')
-            END AS status
+            updated_at
 
         FROM public.emergency_incidents
 
@@ -127,12 +125,19 @@ try {
     $incidents = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
     // --------------------------------------------------
-    // 6. NORMALIZE RESPONSE DATA
+    // 7. NORMALIZE INCIDENT DATA
     // --------------------------------------------------
 
     foreach ($incidents as &$incident) {
 
-        $incident['id'] = (int) $incident['id'];
+        $incident['incident_id'] =
+            (int) $incident['incident_id'];
+
+        $incident['id'] =
+            $incident['incident_id'];
+
+        $incident['type'] =
+            $incident['emergency_type'];
 
         $incident['persons_affected'] =
             (int) ($incident['persons_affected'] ?? 0);
@@ -147,40 +152,73 @@ try {
                 ? (float) $incident['longitude']
                 : null;
 
-        $incident['photo_path'] =
-            $incident['photo_path'] ?? null;
+        $incident['gps_accuracy'] =
+            $incident['gps_accuracy'] !== null
+                ? (float) $incident['gps_accuracy']
+                : null;
+
+        // Normalize incident status for the Command Center.
+        $rawStatus = strtolower(
+            trim((string) ($incident['status'] ?? 'reported'))
+        );
+
+        switch ($rawStatus) {
+
+            case 'reported':
+            case 'new':
+            case 'pending':
+                $incident['status'] = 'New';
+                break;
+
+            case 'acknowledged':
+                $incident['status'] = 'Acknowledged';
+                break;
+
+            case 'under assessment':
+            case 'assessing':
+                $incident['status'] = 'Under Assessment';
+                break;
+
+            case 'dispatched':
+                $incident['status'] = 'Dispatched';
+                break;
+
+            case 'resolved':
+            case 'closed':
+                $incident['status'] = 'Resolved';
+                break;
+
+            default:
+                $incident['status'] =
+                    ucfirst($rawStatus);
+                break;
+        }
     }
 
     unset($incident);
 
     // --------------------------------------------------
-    // 7. RETURN JSON RESPONSE
+    // 8. RETURN SUCCESS RESPONSE
     // --------------------------------------------------
 
-    http_response_code(200);
-
-    echo json_encode(
-        [
-            'success' => true,
-            'count' => count($incidents),
-            'incidents' => $incidents
-        ],
-        JSON_UNESCAPED_SLASHES |
-        JSON_INVALID_UTF8_SUBSTITUTE
-    );
+    respond(200, [
+        'success' => true,
+        'message' => 'Emergency reports retrieved successfully.',
+        'count' => count($incidents),
+        'incidents' => $incidents
+    ]);
 
 } catch (Throwable $e) {
 
-    // Log the actual error in Render logs.
+    // Detailed error is available in Render logs.
     error_log(
         'MDRRMO Incident List API Error: ' .
+        get_class($e) . ': ' .
         $e->getMessage()
     );
 
-    http_response_code(500);
-
-    echo json_encode([
+    respond(500, [
         'success' => false,
-        'message' => 'Unable to retrieve incident reports.'
+        'message' => 'Unable to retrieve emergency reports. Check the Render server logs.'
     ]);
 }
